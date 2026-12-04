@@ -1,797 +1,495 @@
-# habib-premium-bot
-Habib Premium Telegram Bot
-
-import os
-import json
 import re
-import time
-import secrets
-from datetime import datetime
-
-from telegram import Update, ReplyKeyboardMarkup
+import sqlite3
+from telegram import (
+    Update,
+    ReplyKeyboardMarkup,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+)
 from telegram.ext import (
     Application,
     CommandHandler,
     MessageHandler,
+    CallbackQueryHandler,
+    filters,
     ContextTypes,
-    filters
 )
 
-# ============== SETTINGS ==============
+# এখানে আপনার আসল বট টোকেন বসান
+BOT_TOKEN = "9292133405:AAEVWug4PbTq0eUetlwWCNCIksbLZFEYIaU"
 
-TOKEN = "9292133405:AAEVWug4PbTq0eUetlwWCNCIksbLZFEYIaU"
 ADMIN_ID = 8399743733
-DATA_FILE = "bot_data.json"
-
-OTP_EXPIRY = 300
-MAX_ATTEMPTS = 5
+OTP_GROUP_ID = -1001234567890
+OTP_GROUP_URL = "https://t.me/your_otp_group"
+OTP_REWARD = 0.80
+NUMBERS_PER_REQUEST = 3
+DB_PATH = "bot_data.db"
 
 COUNTRIES = {
-    "🇧🇩 Bangladesh": ("BD", "+880"),
-    "🇹🇳 Tunisia": ("TN", "+216"),
-    "🇲🇼 Malawi": ("MW", "+265"),
-    "🇱🇾 Libya": ("LY", "+218"),
-    "🇹🇬 Togo": ("TG", "+228"),
-    "🇲🇱 Mali": ("ML", "+223"),
-    "🇧🇯 Benin": ("BJ", "+229"),
-    "🇸🇳 Senegal": ("SN", "+221"),
-    "🇲🇾 Malaysia": ("MY", "+60"),
+    "senegal": {"name": "🇸🇳 Senegal", "code": "+221"},
+    "sl": {"name": "🇸🇱 Sierra Leone", "code": "+232"},
+    "somalia": {"name": "🇸🇴 Somalia", "code": "+252"},
+    "srilanka": {"name": "🇱🇰 Sri Lanka", "code": "+94"},
+    "uzbek": {"name": "🇺🇿 Uzbekistan", "code": "+998"},
+    "libya": {"name": "🇱🇾 Libya LDM", "code": "+218"},
 }
 
-COUNTRY_NAMES = {
-    code: name for name, (code, prefix) in COUNTRIES.items()
-}
 
-# ============== DATABASE ==============
+def get_conn():
+    return sqlite3.connect(DB_PATH)
 
-def load_data():
-    default = {
-        "stock": {},
-        "balance": {},
-        "history": [],
-        "payments": [],
-        "users": [],
-        "claims": {},
-        "referrals": {},
-        "referred_by": {},
-        "otp_requests": 0,
-        "otp_verified": 0
+
+def init_db():
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY,
+            balance REAL DEFAULT 0.0,
+            otp_count INTEGER DEFAULT 0,
+            referrals INTEGER DEFAULT 0,
+            referred_by INTEGER,
+            selected_country TEXT DEFAULT 'libya'
+        )
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS numbers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            country_key TEXT NOT NULL,
+            phone_number TEXT NOT NULL UNIQUE,
+            is_used INTEGER DEFAULT 0,
+            assigned_to INTEGER
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
+
+
+def ensure_user(user_id: int, referrer_id: int | None = None):
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT user_id FROM users WHERE user_id = ?", (user_id,))
+    if not cur.fetchone():
+        valid_ref = referrer_id if (referrer_id and referrer_id != user_id) else None
+        cur.execute(
+            "INSERT INTO users (user_id, referred_by) VALUES (?, ?)",
+            (user_id, valid_ref),
+        )
+        if valid_ref:
+            cur.execute("SELECT user_id FROM users WHERE user_id = ?", (valid_ref,))
+            if cur.fetchone():
+                cur.execute(
+                    "UPDATE users SET referrals = referrals + 1 WHERE user_id = ?",
+                    (valid_ref,),
+                )
+        conn.commit()
+    conn.close()
+
+
+def get_user(user_id: int):
+    ensure_user(user_id)
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT user_id, balance, otp_count, referrals, selected_country FROM users WHERE user_id = ?",
+        (user_id,),
+    )
+    row = cur.fetchone()
+    conn.close()
+    return {
+        "user_id": row[0],
+        "balance": row[1],
+        "otp_count": row[2],
+        "referrals": row[3],
+        "selected_country": row[4] if row[4] in COUNTRIES else "libya",
     }
 
-    if os.path.exists(DATA_FILE):
+
+def set_user_country(user_id: int, country_key: str):
+    ensure_user(user_id)
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute(
+        "UPDATE users SET selected_country = ? WHERE user_id = ?",
+        (country_key, user_id),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_stock_counts() -> dict[str, int]:
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT country_key, COUNT(*) FROM numbers WHERE is_used = 0 GROUP BY country_key"
+    )
+    rows = cur.fetchall()
+    conn.close()
+    counts = {k: 0 for k in COUNTRIES}
+    for k, cnt in rows:
+        counts[k] = cnt
+    return counts
+
+
+def get_active_count(user_id: int) -> int:
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT COUNT(*) FROM numbers WHERE assigned_to = ? AND is_used = 1",
+        (user_id,),
+    )
+    cnt = cur.fetchone()[0]
+    conn.close()
+    return cnt
+
+
+def claim_numbers(user_id: int, country_key: str, limit: int) -> list[str]:
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute(
+        """
+        SELECT id, phone_number FROM numbers
+        WHERE country_key = ? AND is_used = 0
+        ORDER BY id ASC LIMIT ?
+        """,
+        (country_key, limit),
+    )
+    rows = cur.fetchall()
+    claimed = []
+    for num_id, phone in rows:
+        cur.execute(
+            "UPDATE numbers SET is_used = 1, assigned_to = ? WHERE id = ?",
+            (user_id, num_id),
+        )
+        claimed.append(phone)
+    conn.commit()
+    conn.close()
+    return claimed
+
+
+def add_numbers_db(country_key: str, raw_list: list[str]) -> int:
+    added = 0
+    conn = get_conn()
+    cur = conn.cursor()
+    for item in raw_list:
+        phone = re.sub(r"[^\d+]", "", item).strip()
+        if not phone:
+            continue
         try:
-            with open(DATA_FILE, "r", encoding="utf-8") as f:
-                saved = json.load(f)
-
-            for key, value in default.items():
-                saved.setdefault(key, value)
-
-            return saved
-
-        except (ValueError, OSError):
-            print("Database error.")
-
-    return default
+            cur.execute(
+                "INSERT INTO numbers (country_key, phone_number) VALUES (?, ?)",
+                (country_key, phone),
+            )
+            added += 1
+        except sqlite3.IntegrityError:
+            pass
+    conn.commit()
+    conn.close()
+    return added
 
 
-data = load_data()
-
-
-def save_data():
-    with open(DATA_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=4)
-
-
-def now():
-    return datetime.now().strftime("%Y-%m-%d %H:%M")
-
-
-def is_admin(uid):
-    return uid == ADMIN_ID
-
-
-# ============== KEYBOARDS ==============
-
-def main_keyboard(uid):
-    buttons = [
-        ["📱 Get Demo 3", "📱 Get Demo 10"],
-        ["🌍 Change Country", "📦 Available Stock"],
-        ["📊 My Stats", "🏆 Leaderboard"],
-        ["💰 My Balance", "💳 Demo Payments"],
-        ["🎁 My Referral Link", "ℹ️ Help"],
-        ["🔐 Demo OTP", "✅ Verify OTP"]
+def main_menu_keyboard():
+    keyboard = [
+        ["📱 Get Numbers", "🌍 Change Country"],
+        ["📊 My Stats", "💸 Withdraw"],
+        ["🏆 Leaderboard", "🎁 My Referral Link"],
+        ["ℹ️ Help"],
     ]
-
-    if is_admin(uid):
-        buttons.append(["👑 Admin Panel"])
-
-    return ReplyKeyboardMarkup(
-        buttons,
-        resize_keyboard=True
-    )
+    return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
 
 
-def admin_keyboard():
-    return ReplyKeyboardMarkup(
+def country_list_keyboard():
+    stocks = get_stock_counts()
+
+    def label(key):
+        return f"{COUNTRIES[key]['name']} ({stocks.get(key, 0)})"
+
+    return InlineKeyboardMarkup(
         [
-            ["➕ Add Demo Stock"],
-            ["🗑️ Delete Demo Stock"],
-            ["📦 Available Stock"],
-            ["📊 Statistics"],
-            ["📜 All History"],
-            ["🏠 Main Menu", "❌ Cancel"]
-        ],
-        resize_keyboard=True
+            [
+                InlineKeyboardButton(label("senegal"), callback_data="country_senegal"),
+                InlineKeyboardButton(label("sl"), callback_data="country_sl"),
+            ],
+            [
+                InlineKeyboardButton(label("somalia"), callback_data="country_somalia"),
+                InlineKeyboardButton(label("srilanka"), callback_data="country_srilanka"),
+            ],
+            [
+                InlineKeyboardButton(label("uzbek"), callback_data="country_uzbek"),
+                InlineKeyboardButton(label("libya"), callback_data="country_libya"),
+            ],
+            [InlineKeyboardButton("⬅️ Back", callback_data="back_main")],
+        ]
     )
 
 
-# ============== START & REFERRAL ==============
+def after_number_keyboard():
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🌍 Change Country", callback_data="open_countries"),
+                InlineKeyboardButton("📢 OTP Group", url=OTP_GROUP_URL),
+            ]
+        ]
+    )
+
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    args = context.args
+    user_id = update.effective_user.id
 
-    if uid not in data["users"]:
-        data["users"].append(uid)
-        data["balance"][str(uid)] = 100
+    referrer_id = None
+    if context.args:
+        try:
+            referrer_id = int(context.args[0])
+        except ValueError:
+            referrer_id = None
 
-        if args and args[0].startswith("ref_"):
-            try:
-                referrer = int(args[0][4:])
-
-                if referrer != uid and referrer in data["users"]:
-                    if str(uid) not in data["referred_by"]:
-                        data["referred_by"][str(uid)] = referrer
-
-                        key = str(referrer)
-                        data["balance"][key] = (
-                            data["balance"].get(key, 100) + 20
-                        )
-
-                        data["referrals"][key] = (
-                            data["referrals"].get(key, 0) + 1
-                        )
-
-            except ValueError:
-                pass
-
-        save_data()
-
-    context.user_data["country"] = "BD"
-
+    ensure_user(user_id, referrer_id=referrer_id)
     await update.message.reply_text(
-        "👑 WELCOME TO HABIB PREMIUM BOT\n\n"
-        "📱 Demo Stock Available\n"
-        "🔐 Demo OTP Verification\n"
-        "💰 Demo Balance System\n\n"
-        "⚠️ TEST MODE ONLY\n"
-        "No real SMS or payments.",
-        reply_markup=main_keyboard(uid)
+        "👋 স্বাগতম! নিচের মেনু থেকে আপনার প্রয়োজনীয় অপশনটি বেছে নিন:",
+        reply_markup=main_menu_keyboard(),
     )
 
 
-# ============== COUNTRY ==============
-
-async def country_menu(update, context):
-    buttons = [
-        [name] for name in COUNTRIES
-    ]
-
-    buttons.append(["🏠 Main Menu"])
-
-    await update.message.reply_text(
-        "🌍 SELECT YOUR COUNTRY",
-        reply_markup=ReplyKeyboardMarkup(
-            buttons,
-            resize_keyboard=True
-        )
-    )
-
-
-async def select_country(update, context):
-    name = update.message.text
-
-    if name not in COUNTRIES:
-        return
-
-    code, prefix = COUNTRIES[name]
-    context.user_data["country"] = code
-
-    await update.message.reply_text(
-        f"✅ Country Selected!\n\n"
-        f"🌍 Country: {name}\n"
-        f"🔢 Country Code: {prefix}",
-        reply_markup=main_keyboard(
-            update.effective_user.id
-        )
-    )
-
-
-# ============== DEMO OTP ==============
-
-async def request_otp(update, context):
-    current = time.time()
-
-    old_expiry = context.user_data.get("otp_expiry", 0)
-
-    if context.user_data.get("otp") and current < old_expiry:
-        await update.message.reply_text(
-            "⏳ Demo OTP already active."
-        )
-        return
-
-    otp = str(secrets.randbelow(900000) + 100000)
-
-    context.user_data["otp"] = otp
-    context.user_data["otp_expiry"] = current + OTP_EXPIRY
-    context.user_data["otp_attempts"] = 0
-
-    data["otp_requests"] += 1
-    save_data()
-
-    await update.message.reply_text(
-        "🔐 DEMO OTP GENERATED\n\n"
-        f"Your Demo OTP: {otp}\n\n"
-        "⏳ Validity: 5 Minutes\n"
-        "🔢 Maximum Attempts: 5\n\n"
-        "⚠️ TEST ONLY"
-    )
-
-
-async def verify_otp(update, context):
-    if not context.user_data.get("otp"):
-        await update.message.reply_text(
-            "❌ No active Demo OTP!\n"
-            "First select Demo OTP."
-        )
-        return
-
-    context.user_data["waiting_otp"] = True
-
-    await update.message.reply_text(
-        "🔢 Enter your 6-digit Demo OTP:"
-    )
-
-
-async def check_otp(update, context):
-    if not context.user_data.get("waiting_otp"):
-        return False
-
-    entered = update.message.text.strip()
-    otp = context.user_data.get("otp")
-
-    if not otp:
-        context.user_data["waiting_otp"] = False
-        return False
-
-    if time.time() > context.user_data.get("otp_expiry", 0):
-        context.user_data.pop("otp", None)
-        context.user_data["waiting_otp"] = False
-
-        await update.message.reply_text(
-            "⌛ Demo OTP Expired!"
-        )
-        return True
-
-    if not re.fullmatch(r"[0-9]{6}", entered):
-        await update.message.reply_text(
-            "❌ Enter a valid 6-digit OTP."
-        )
-        return True
-
-    attempts = context.user_data.get("otp_attempts", 0) + 1
-    context.user_data["otp_attempts"] = attempts
-
-    if entered == otp:
-        for key in (
-            "otp", "otp_expiry",
-            "otp_attempts", "waiting_otp"
-        ):
-            context.user_data.pop(key, None)
-
-        data["otp_verified"] += 1
-        save_data()
-
-        await update.message.reply_text(
-            "✅ DEMO VERIFICATION SUCCESSFUL!\n\n"
-            "Your test account is verified.",
-            reply_markup=main_keyboard(
-                update.effective_user.id
-            )
-        )
-        return True
-
-    if attempts >= MAX_ATTEMPTS:
-        for key in (
-            "otp", "otp_expiry",
-            "otp_attempts", "waiting_otp"
-        ):
-            context.user_data.pop(key, None)
-
-        await update.message.reply_text(
-            "❌ Maximum attempts reached."
-        )
-        return True
-
-    await update.message.reply_text(
-        f"❌ Incorrect OTP!\n"
-        f"Attempts remaining: {MAX_ATTEMPTS - attempts}"
-    )
-
-    return True
-
-
-# ============== DEMO STOCK ==============
-
-def valid_demo_id(item):
-    return bool(
-        re.fullmatch(
-            r"(DEMO|TEST)-[A-Z0-9-]{3,30}",
-            item.upper()
-        )
-    )
-
-
-async def get_stock(update, context, count):
-    uid = update.effective_user.id
-    country = context.user_data.get("country", "BD")
-
-    stock = data["stock"].setdefault(country, [])
-
-    if len(stock) < count:
-        await update.message.reply_text(
-            "❌ Not Enough Demo Stock!\n\n"
-            f"📦 Available: {len(stock)}"
-        )
-        return
-
-    selected = stock[:count]
-    del stock[:count]
-
-    data["history"].append({
-        "user": uid,
-        "country": country,
-        "items": selected,
-        "time": now()
-    })
-
-    key = str(uid)
-    data["claims"][key] = data["claims"].get(key, 0) + count
-
-    save_data()
-
-    name = COUNTRY_NAMES.get(country, country)
-
-    numbers = "\n".join(
-        f"<code>{item}</code>" for item in selected
-    )
-
-    await update.message.reply_text(
-        "🎉 SUCCESS! YOU GOT DEMO IDs\n\n"
-        f"🌍 Country: {name}\n"
-        f"🔢 Country Code: {country}\n\n"
-        f"📱 DEMO IDs:\n{numbers}\n\n"
-        f"📊 Active Demo IDs: {len(stock)}",
-        parse_mode="HTML",
-        reply_markup=main_keyboard(uid)
-    )
-
-
-# ============== AVAILABLE STOCK ==============
-
-async def available_stock(update, context):
-    text = "📦 AVAILABLE DEMO STOCK\n\n"
-
-    for name, (code, prefix) in COUNTRIES.items():
-        count = len(data["stock"].get(code, []))
-        text += f"{name}: {count}\n"
-
-    await update.message.reply_text(text)
-
-
-# ============== BALANCE ==============
-
-async def balance(update, context):
-    uid = str(update.effective_user.id)
-    amount = data["balance"].get(uid, 100)
-
-    await update.message.reply_text(
-        f"💰 YOUR DEMO BALANCE\n\n"
-        f"🪙 Coins: {amount}"
-    )
-
-
-# ============== PAYMENTS ==============
-
-async def payments(update, context):
-    uid = update.effective_user.id
-
-    data["payments"].append({
-        "user": uid,
-        "status": "Pending Demo Request",
-        "time": now()
-    })
-
-    save_data()
-
-    await update.message.reply_text(
-        "💳 DEMO PAYMENTS\n\n"
-        "✅ Demo Payment Request Submitted!\n\n"
-        "⚠️ No real money is transferred."
-    )
-
-
-# ============== MY STATS ==============
-
-async def my_stats(update, context):
-    uid = str(update.effective_user.id)
-
-    claims = data["claims"].get(uid, 0)
-    referrals = data["referrals"].get(uid, 0)
-    coins = data["balance"].get(uid, 100)
-
-    await update.message.reply_text(
-        "📊 YOUR STATISTICS\n\n"
-        f"📱 Demo IDs Used: {claims}\n"
-        f"👥 Referrals: {referrals}\n"
-        f"💰 Balance: {coins} Coins"
-    )
-
-
-# ============== LEADERBOARD ==============
-
-async def leaderboard(update, context):
-    ranking = sorted(
-        data["claims"].items(),
-        key=lambda x: x[1],
-        reverse=True
-    )[:10]
-
-    text = "🏆 TOP USERS LEADERBOARD\n\n"
-
-    if not ranking:
-        text += "No activity yet."
-
-    for i, (uid, count) in enumerate(ranking, 1):
-        text += f"{i}. User {uid}: {count} Demo IDs\n"
-
-    await update.message.reply_text(text)
-
-
-# ============== REFERRAL ==============
-
-async def referral(update, context):
-    uid = update.effective_user.id
-    bot = await context.bot.get_me()
-
-    link = f"https://t.me/{bot.username}?start=ref_{uid}"
-
-    await update.message.reply_text(
-        "🎁 YOUR REFERRAL LINK\n\n"
-        f"{link}\n\n"
-        "👥 Invite friends using your link.\n"
-        "🪙 Demo Reward: 20 Coins per valid referral."
-    )
-
-
-# ============== HELP ==============
-
-async def help_menu(update, context):
-    await update.message.reply_text(
-        "ℹ️ HABIB PREMIUM BOT HELP\n\n"
-        "📱 Get Demo 3 / 10: Get test IDs\n"
-        "🌍 Change Country: Select country\n"
-        "📦 Available Stock: View demo stock\n"
-        "🔐 Demo OTP: Generate test OTP\n"
-        "📊 My Stats: View your statistics\n"
-        "🏆 Leaderboard: Top users\n"
-        "💰 My Balance: View demo coins\n"
-        "🎁 Referral: Invite friends\n\n"
-        "⚠️ All features are for testing only."
-    )
-
-
-# ============== ADMIN PANEL ==============
-
-async def admin_panel(update, context):
-    if not is_admin(update.effective_user.id):
-        return
-
-    context.user_data.pop("admin_action", None)
-
-    await update.message.reply_text(
-        "👑 HABIB PREMIUM ADMIN PANEL",
-        reply_markup=admin_keyboard()
-    )
-
-
-async def add_stock(update, context):
-    if not is_admin(update.effective_user.id):
-        return
-
-    context.user_data["admin_action"] = "add"
-
-    await update.message.reply_text(
-        "🌍 Enter Country Code:\n\n"
-        "BD / TN / MW / LY / TG / ML / BJ / SN / MY\n\n"
-        "Cancel করতে /cancel লিখুন।"
-    )
-
-
-async def delete_stock(update, context):
-    if not is_admin(update.effective_user.id):
-        return
-
-    context.user_data["admin_action"] = "delete"
-
-    await update.message.reply_text(
-        "যে Demo ID মুছতে চান সেটি লিখুন।"
-    )
-
-
-async def admin_input(update, context):
-    if not is_admin(update.effective_user.id):
-        return False
-
-    action = context.user_data.get("admin_action")
-
-    if not action:
-        return False
-
-    value = update.message.text.strip()
-
-    if action == "add":
-        country = value.upper()
-
-        if country not in COUNTRY_NAMES:
+async def handle_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    text = (update.message.text or "").strip()
+    u_data = get_user(user.id)
+
+    # অ্যাডমিন যদি 'add <country> <numbers>' লিখে পাঠান
+    if user.id == ADMIN_ID and text.lower().startswith("add "):
+        parts = [p for p in re.split(r"[\s,]+", text[4:].strip()) if p]
+        keys_str = ", ".join(COUNTRIES.keys())
+        if len(parts) < 2:
             await update.message.reply_text(
-                "❌ Invalid Country Code!\n"
-                "BD / TN / MW / LY / TG / ML / BJ / SN / MY"
+                f"লিখুন: `add <country_key> <number1, number2>`\nKeys: `{keys_str}`",
+                parse_mode="Markdown",
             )
-            return True
-
-        context.user_data["add_country"] = country
-        context.user_data["admin_action"] = "add_ids"
-
-        await update.message.reply_text(
-            "Demo ID লিখুন।\n"
-            "এক লাইনে একটি করে।\n\n"
-            "Example:\n"
-            "DEMO-TEST-001\n"
-            "DEMO-TEST-002"
-        )
-        return True
-
-    if action == "add_ids":
-        country = context.user_data.get("add_country")
-
-        stock = data["stock"].setdefault(country, [])
-
-        all_stock = [
-            item
-            for items in data["stock"].values()
-            for item in items
-        ]
-
-        added = duplicate = invalid = 0
-
-        for item in value.splitlines():
-            item = item.strip().upper()
-
-            if not item:
-                continue
-
-            if not valid_demo_id(item):
-                invalid += 1
-            elif item in all_stock:
-                duplicate += 1
-            else:
-                stock.append(item)
-                all_stock.append(item)
-                added += 1
-
-        save_data()
-
-        context.user_data.pop("admin_action", None)
-        context.user_data.pop("add_country", None)
-
-        await update.message.reply_text(
-            f"✅ Added: {added}\n"
-            f"♻️ Duplicate: {duplicate}\n"
-            f"❌ Invalid: {invalid}\n"
-            f"📦 Total Stock: {len(stock)}",
-            reply_markup=admin_keyboard()
-        )
-        return True
-
-    if action == "delete":
-        removed = 0
-
-        for stock in data["stock"].values():
-            while value.upper() in stock:
-                stock.remove(value.upper())
-                removed += 1
-
-        save_data()
-        context.user_data.pop("admin_action", None)
-
-        await update.message.reply_text(
-            "✅ Demo ID Deleted!"
-            if removed else "❌ ID Not Found.",
-            reply_markup=admin_keyboard()
-        )
-        return True
-
-    return False
-
-
-# ============== ADMIN HISTORY ==============
-
-async def all_history(update, context):
-    if not is_admin(update.effective_user.id):
-        return
-
-    if not data["history"]:
-        await update.message.reply_text("No history found.")
-        return
-
-    text = "📜 ALL DEMO HISTORY\n\n"
-
-    for item in data["history"][-15:]:
-        text += (
-            f"User: {item['user']}\n"
-            f"Country: {item['country']}\n"
-            f"IDs: {len(item['items'])}\n"
-            f"Time: {item['time']}\n\n"
-        )
-
-    await update.message.reply_text(text)
-
-
-async def statistics(update, context):
-    total = sum(
-        len(stock) for stock in data["stock"].values()
-    )
-
-    await update.message.reply_text(
-        "📊 BOT STATISTICS\n\n"
-        f"👥 Users: {len(data['users'])}\n"
-        f"📦 Demo IDs: {total}\n"
-        f"🔐 OTP Requests: {data['otp_requests']}\n"
-        f"✅ OTP Verified: {data['otp_verified']}\n"
-        f"📜 History: {len(data['history'])}\n"
-        f"💳 Demo Payments: {len(data['payments'])}"
-    )
-
-
-# ============== CANCEL ==============
-
-async def cancel(update, context):
-    context.user_data.pop("admin_action", None)
-    context.user_data.pop("add_country", None)
-    context.user_data.pop("waiting_otp", None)
-
-    await update.message.reply_text(
-        "❌ Current action cancelled.",
-        reply_markup=main_keyboard(
-            update.effective_user.id
-        )
-    )
-
-
-# ============== MESSAGE HANDLER ==============
-
-async def messages(update, context):
-    uid = update.effective_user.id
-    msg = update.message.text.strip()
-
-    # Main menu buttons take priority over pending admin actions
-    if msg in ("🏠 Main Menu", "❌ Cancel"):
-        context.user_data.pop("admin_action", None)
-        context.user_data.pop("add_country", None)
-        context.user_data.pop("waiting_otp", None)
-
-        await update.message.reply_text(
-            "🏠 Main Menu",
-            reply_markup=main_keyboard(uid)
-        )
-        return
-
-    # Country selection
-    if msg in COUNTRIES:
-        context.user_data.pop("admin_action", None)
-        context.user_data.pop("waiting_otp", None)
-        await select_country(update, context)
-        return
-
-    # OTP verification
-    if context.user_data.get("waiting_otp"):
-        if await check_otp(update, context):
             return
 
-    # Admin input
-    if await admin_input(update, context):
-        return
+        c_key = parts[0].lower()
+        if c_key not in COUNTRIES:
+            await update.message.reply_text(
+                f"⚠️ দেশের key সঠিক নয়। Keys: `{keys_str}`",
+                parse_mode="Markdown",
+            )
+            return
 
-    # Main buttons
-    if msg == "🔐 Demo OTP":
-        await request_otp(update, context)
-
-    elif msg == "✅ Verify OTP":
-        await verify_otp(update, context)
-
-    elif msg == "📱 Get Demo 3":
-        await get_stock(update, context, 3)
-
-    elif msg == "📱 Get Demo 10":
-        await get_stock(update, context, 10)
-
-    elif msg == "🌍 Change Country":
-        context.user_data.pop("admin_action", None)
-        await country_menu(update, context)
-
-    elif msg == "📦 Available Stock":
-        context.user_data.pop("admin_action", None)
-        await available_stock(update, context)
-
-    elif msg == "💰 My Balance":
-        await balance(update, context)
-
-    elif msg == "💳 Demo Payments":
-        await payments(update, context)
-
-    elif msg == "📊 My Stats":
-        await my_stats(update, context)
-
-    elif msg == "🏆 Leaderboard":
-        await leaderboard(update, context)
-
-    elif msg == "🎁 My Referral Link":
-        await referral(update, context)
-
-    elif msg == "ℹ️ Help":
-        await help_menu(update, context)
-
-    elif msg == "👑 Admin Panel":
-        await admin_panel(update, context)
-
-    elif msg == "➕ Add Demo Stock":
-        await add_stock(update, context)
-
-    elif msg == "🗑️ Delete Demo Stock":
-        await delete_stock(update, context)
-
-    elif msg == "📊 Statistics":
-        await statistics(update, context)
-
-    elif msg == "📜 All History":
-        await all_history(update, context)
-
-
-# ============== RUN BOT ==============
-
-def main():
-    if not TOKEN:
-        print("ERROR: BOT_TOKEN is missing!")
-        return
-
-    app = Application.builder().token(TOKEN).build()
-
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("cancel", cancel))
-
-    app.add_handler(
-        MessageHandler(
-            filters.TEXT & ~filters.COMMAND,
-            messages
+        added = add_numbers_db(c_key, parts[1:])
+        stocks = get_stock_counts()
+        await update.message.reply_text(
+            f"✅ {COUNTRIES[c_key]['name']} এ {added} টি নাম্বার যুক্ত হয়েছে। স্টক: {stocks[c_key]}"
         )
+        return
+
+    if text == "🌍 Change Country":
+        await update.message.reply_text(
+            "🌐 একটি দেশ নির্বাচন করুন:", reply_markup=country_list_keyboard()
+        )
+
+    elif text == "📱 Get Numbers":
+        c_key = u_data["selected_country"]
+        c_info = COUNTRIES[c_key]
+        nums = claim_numbers(user.id, c_key, NUMBERS_PER_REQUEST)
+
+        if not nums:
+            await update.message.reply_text(
+                f"⚠️ দুঃখিত, {c_info['name']} দেশে বর্তমানে কোনো নাম্বার স্টকে নেই। অন্য দেশ চেষ্টা করুন।",
+                reply_markup=country_list_keyboard(),
+            )
+            return
+
+        active_cnt = get_active_count(user.id)
+        num_lines = "\n".join(f"`{n}`" for n in nums)
+        msg = (
+            f"🎉 Success! You got {len(nums)} {c_info['name']} new numbers!\n"
+            f"🌐 Country Code: {c_info['code']}\n\n"
+            f"📱 Without Country Code:\n"
+            f"{num_lines}\n\n"
+            f"📊 Active Numbers: {active_cnt}"
+        )
+        await update.message.reply_text(
+            msg, parse_mode="Markdown", reply_markup=after_number_keyboard()
+        )
+
+    elif text == "📊 My Stats":
+        await update.message.reply_text(
+            f"📊 আপনার পরিসংখ্যান:\n"
+            f"• মোট OTP: {u_data['otp_count']}\n"
+            f"• মোট রেফারেল: {u_data['referrals']}\n"
+            f"• বর্তমান ব্যালেন্স: {u_data['balance']:.2f} টাকা"
+        )
+
+    elif text == "💸 Withdraw":
+        if u_data["balance"] <= 0:
+            await update.message.reply_text(
+                f"💸 আপনার বর্তমান ব্যালেন্স {u_data['balance']:.2f} টাকা। উত্তোলনের জন্য ন্যূনতম ব্যালেন্স প্রয়োজন।"
+            )
+            return
+
+        try:
+            await context.bot.send_message(
+                chat_id=ADMIN_ID,
+                text=(
+                    f"🔔 নতুন Withdraw রিকোয়েস্ট!\n"
+                    f"• ইউজার: {user.full_name} ({user.id})\n"
+                    f"• পরিমাণ: {u_data['balance']:.2f} টাকা"
+                ),
+            )
+        except Exception:
+            pass
+
+        await update.message.reply_text(
+            f"✅ {u_data['balance']:.2f} টাকা উত্তোলনের অনুরোধ অ্যাডমিনের কাছে পাঠানো হয়েছে।"
+        )
+
+    elif text == "🏆 Leaderboard":
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute("SELECT user_id, balance FROM users ORDER BY balance DESC LIMIT 10")
+        top_users = cur.fetchall()
+        conn.close()
+
+        if not top_users:
+            await update.message.reply_text("🏆 শীর্ষ ব্যবহারকারীদের তালিকা এখানে দেখাবে।")
+            return
+
+        lines = ["🏆 শীর্ষ ব্যবহারকারীদের তালিকা:\n"]
+        for idx, (uid, bal) in enumerate(top_users, start=1):
+            lines.append(f"{idx}. ইউজার {uid} — {bal:.2f} টাকা")
+        await update.message.reply_text("\n".join(lines))
+
+    elif text == "🎁 My Referral Link":
+        user_id = update.effective_user.id
+        bot_username = (await context.bot.get_me()).username
+        await update.message.reply_text(
+            f"🎁 আপনার রেফারেল লিংক:\nhttps://t.me/{bot_username}?start={user_id}"
+        )
+
+    elif text == "ℹ️ Help":
+        await update.message.reply_text(
+            "ℹ️ যেকোনো সহায়তার জন্য অ্যাডমিনের সাথে যোগাযোগ করুন।\n"
+            "• প্রতি OTP-তে পাবেন ০.৮০ টাকা (৮০ পয়সা)।"
+        )
+
+
+async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    user_id = query.from_user.id
+
+    if query.data == "open_countries":
+        await query.message.reply_text(
+            "🌐 একটি দেশ নির্বাচন করুন:", reply_markup=country_list_keyboard()
+        )
+    elif query.data == "back_main":
+        await query.message.delete()
+    elif query.data.startswith("country_"):
+        country_key = query.data.replace("country_", "")
+        if country_key in COUNTRIES:
+            set_user_country(user_id, country_key)
+            await query.edit_message_text(
+                f"✅ আপনি {COUNTRIES[country_key]['name']} নির্বাচন করেছেন। এখন '📱 Get Numbers' বাটনে চাপুন।"
+            )
+
+
+async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return
+
+    doc = update.message.document
+    if not doc or not doc.file_name.endswith(".txt"):
+        await update.message.reply_text("⚠️ অনুগ্রহ করে শুধু .txt ফাইল পাঠান।")
+        return
+
+    country_key = (update.message.caption or "libya").strip().lower()
+    if country_key not in COUNTRIES:
+        country_key = "libya"
+
+    tg_file = await doc.get_file()
+    raw_bytes = await tg_file.download_as_bytearray()
+    lines = [
+        ln.strip()
+        for ln in raw_bytes.decode("utf-8", errors="ignore").splitlines()
+        if ln.strip()
+    ]
+
+    added = add_numbers_db(country_key, lines)
+    stocks = get_stock_counts()
+    await update.message.reply_text(
+        f"✅ {COUNTRIES[country_key]['name']} এর জন্য {added} টি নতুন নাম্বার যুক্ত হয়েছে! স্টক: {stocks[country_key]}"
     )
 
-    print("Habib Premium Bot is running...")
 
+async def monitor_otp_group(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    if not msg or msg.chat.id != OTP_GROUP_ID or not msg.text:
+        return
+
+    found_nums = re.findall(r"\d{7,15}", msg.text)
+    found_otps = re.findall(r"\b\d{4,8}\b", msg.text)
+    if not found_nums:
+        return
+
+    conn = get_conn()
+    cur = conn.cursor()
+
+    for raw_num in found_nums:
+        suffix = raw_num[-7:]
+        cur.execute(
+            "SELECT assigned_to FROM numbers WHERE phone_number LIKE ? AND is_used = 1",
+            (f"%{suffix}",),
+        )
+        row = cur.fetchone()
+        if row and row[0]:
+            user_id = row[0]
+            cur.execute(
+                "UPDATE users SET balance = balance + ?, otp_count = otp_count + 1 WHERE user_id = ?",
+                (OTP_REWARD, user_id),
+            )
+            conn.commit()
+
+            otp_code = found_otps[-1] if found_otps else "প্রাপ্ত হয়েছে"
+            try:
+                await context.bot.send_message(
+                    chat_id=user_id,
+                    text=(
+                        f"📩 নতুন OTP পাওয়া গেছে!\n"
+                        f"📱 নাম্বার: {raw_num}\n"
+                        f"🔐 কোড: {otp_code}\n"
+                        f"💰 যুক্ত হয়েছে: +{OTP_REWARD:.2f} টাকা (৮০ পয়সা)"
+                    ),
+                )
+            except Exception:
+                pass
+            break
+
+    conn.close()
+
+
+def main():
+    if not BOT_TOKEN:
+        print("Error: BOT_TOKEN খালি আছে! কোডের শুরুতে আপনার টোকেন বসান।")
+        return
+
+    init_db()
+    app = Application.builder().token(BOT_TOKEN).build()
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
+    app.add_handler(
+        MessageHandler(filters.Chat(chat_id=OTP_GROUP_ID) & filters.TEXT, monitor_otp_group)
+    )
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_menu))
+    app.add_handler(CallbackQueryHandler(button_callback))
+
+    print("বট চালু হয়েছে...")
     app.run_polling()
 
 
 if __name__ == "__main__":
     main()
-    
