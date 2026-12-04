@@ -19,7 +19,7 @@ from telegram.ext import (
 
 # ============== SETTINGS ==============
 
-TOKEN = "8911769968:AAEuqb9NpVvmKzHQbT9BjAUbdma-KQBd7wA"
+TOKEN = "9292133405:AAEVWug4PbTq0eUetlwWCNCIksbLZFEYIaU"
 ADMIN_ID = 8399743733
 DATA_FILE = "bot_data.json"
 
